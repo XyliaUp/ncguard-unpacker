@@ -10,6 +10,8 @@
 // stream parameters), the carrier's own bytes and the bbt module (code-block keys) are read from the
 // file and validated; the built-in key sets in chacha.cpp are a fallback for the ChaCha generations.
 
+#include "unpacker.h"
+
 #include "bbt.h"
 #include "chacha.h"
 #include "legacy.h"
@@ -19,11 +21,7 @@
 
 #include <iomanip>
 #include <iostream>
-
-#define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
-#include <windows.h>
-#include <conio.h>
+#include <sstream>
 
 namespace ncg {
     namespace {
@@ -105,19 +103,10 @@ namespace ncg {
             }
         };
 
-        int run(int argc, char** argv)
+        fs::path run(const fs::path& path, const fs::path& outdir, Bytes* image_out, std::string* version_out)
         {
-            if (argc < 2 || argc > 3) {
-                std::cout << "Usage: ncguard-unpacker <packed.exe> [outdir]\n"
-                             "Default outdir: directory containing the unpacker executable.\n"
-                             "The generation (legacy XOR/LZSS, ChaCha20/raw-DEFLATE g38 or 2026-12) is detected automatically.\n";
-                return 2;
-            }
-
-            const fs::path exe_dir = fs::absolute(argv[0]).parent_path();
-            const fs::path path = fs::absolute(argv[1]);
-            const fs::path outdir = argc > 2 ? fs::absolute(argv[2]) : exe_dir;
-            fs::create_directories(outdir);
+            if (!image_out)
+                fs::create_directories(outdir);
 
             const Bytes data = read_file(path);
             const pe::PackedHeaders packed = pe::parse_packed_headers(data);
@@ -328,36 +317,93 @@ namespace ncg {
             }
 
             const auto out = pe::rebuild(main_module, packed);
+            const std::string version = out.version.value_or("unpacked");
 
             if (!out.version)
                 std::cout << "[warn] no VS_VERSION_INFO resource, naming output _unpacked\n";
 
-            const auto out_path = outdir / (path.stem().string() + "_" + out.version.value_or("unpacked") + ".exe");
+            if (image_out) {
+                *image_out = out.file;
+
+                if (version_out)
+                    *version_out = version;
+
+                std::cout << "rebuilt " << hex(out.file.size()) << " bytes in memory\n";
+                return {};
+            }
+
+            const auto out_path = outdir / (path.stem().string() + "_" + version + ".exe");
             write_file(out_path, out.file);
             std::cout << "wrote " << out_path.string() << " (" << hex(out.file.size()) << " bytes)\n";
+            return out_path;
+        }
+    }
+
+    namespace {
+        // Progress and diagnostics go to std::cout. A host without a console (a plugin or rundll32)
+        // gets the same text back as a string instead.
+        class CoutCapture {
+        public:
+            CoutCapture() : previous_(std::cout.rdbuf(sink_.rdbuf())) {}
+
+            ~CoutCapture()
+            {
+                std::cout.flush();
+                std::cout.rdbuf(previous_);
+            }
+
+            std::string str() const { return sink_.str(); }
+
+        private:
+            std::ostringstream sink_;
+            std::streambuf* previous_;
+        };
+    }
+
+    Result unpack(const fs::path& packed, const fs::path& outdir)
+    {
+        Result result;
+        CoutCapture capture;
+
+        try {
+            result.output = run(fs::absolute(packed), fs::absolute(outdir), nullptr, nullptr);
+            result.code = 0;
+        } catch (const std::exception& e) {
+            std::cout << "FATAL: " << e.what() << '\n';
+            result.code = 1;
+        }
+
+        std::cout.flush();
+        result.log = capture.str();
+        return result;
+    }
+
+    int unpack_streaming(const fs::path& packed, const fs::path& outdir)
+    {
+        try {
+            run(fs::absolute(packed), fs::absolute(outdir), nullptr, nullptr);
             return 0;
-        }
-    }
-}
-
-int main(int argc, char** argv)
-{
-    int rc;
-
-    try {
-        rc = ncg::run(argc, argv);
-    } catch (const std::exception& e) {
-        std::cerr << "FATAL: " << e.what() << '\n';
-        rc = 1;
-    }
-
-    if (rc != 0) {
-        DWORD pids[2];
-        if (GetConsoleProcessList(pids, 2) <= 1) {
-            std::cerr << "\nUnpacking failed. Press any key to close...";
-            (void)_getch();
+        } catch (const std::exception& e) {
+            std::cerr << "FATAL: " << e.what() << '\n';
+            return 1;
         }
     }
 
-    return rc;
+    Rebuilt rebuild(const fs::path& packed)
+    {
+        Rebuilt rebuilt;
+        CoutCapture capture;
+
+        try {
+            run(fs::absolute(packed), {}, &rebuilt.pe, &rebuilt.version);
+            rebuilt.code = 0;
+        } catch (const std::exception& e) {
+            std::cout << "FATAL: " << e.what() << '\n';
+            rebuilt.code = 1;
+        }
+
+        std::cout.flush();
+        rebuilt.log = capture.str();
+        return rebuilt;
+    }
 }
